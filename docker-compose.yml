@@ -1,0 +1,157 @@
+services:
+  # MySQL 数据库
+  mysql:
+    image: mysql:8.0
+    container_name: movie_mysql
+    environment:
+      MYSQL_ROOT_PASSWORD: root123
+      MYSQL_DATABASE: movie_recommend
+      MYSQL_USER: movie_user
+      MYSQL_PASSWORD: movie_pass
+    ports:
+      - "3306:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+    networks:
+      - movie_network
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Redis 缓存
+  redis:
+    image: redis:7-alpine
+    container_name: movie_redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    networks:
+      - movie_network
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Hadoop NameNode
+  hadoop-namenode:
+    image: bde2020/hadoop-namenode:2.0.0-hadoop3.2.1-java8
+    container_name: movie_hadoop_namenode
+    environment:
+      - CLUSTER_NAME=test
+    ports:
+      - "9870:9870"
+      - "9000:9000"
+    volumes:
+      - hadoop_namenode:/hadoop/dfs/name
+      - ./data:/data
+    networks:
+      - movie_network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9870"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # Hadoop DataNode
+  hadoop-datanode:
+    image: bde2020/hadoop-datanode:2.0.0-hadoop3.2.1-java8
+    container_name: movie_hadoop_datanode
+    environment:
+      - SERVICE_PRECONDITION=hadoop-namenode:9870
+    ports:
+      - "9864:9864"
+    volumes:
+      - hadoop_datanode:/hadoop/dfs/data
+      - ./data:/data
+    networks:
+      - movie_network
+    depends_on:
+      - hadoop-namenode
+
+  # Spark 客户端（用于运行 PySpark）
+  spark:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.spark
+    container_name: movie_spark
+    environment:
+      - SPARK_MODE=client
+      - SPARK_MASTER=local[*]
+      - SPARK_HOME=/opt/spark
+    volumes:
+      - ./backend:/app/backend
+      - ./data:/data
+      - spark_data:/opt/spark/work
+    networks:
+      - movie_network
+    depends_on:
+      - hadoop-namenode
+      - hadoop-datanode
+    command: tail -f /dev/null
+
+  # Django 后端
+  django:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.django
+    container_name: movie_django
+    command: >
+      sh -c "sleep 15 &&
+             python manage.py migrate &&
+             python manage.py collectstatic --noinput &&
+             python manage.py init_data --data-dir /data &&
+             gunicorn movie_recommend.wsgi:application --bind 0.0.0.0:8000"
+    volumes:
+      - ./backend:/app
+      - ./data:/data
+    ports:
+      - "8000:8000"
+    environment:
+      - DEBUG=True
+      - DATABASE_URL=mysql://movie_user:movie_pass@mysql:3306/movie_recommend
+      - REDIS_URL=redis://redis:6379/0
+      - HADOOP_NAMENODE=hadoop-namenode:9000
+      - SPARK_MASTER=spark://spark:7077
+    networks:
+      - movie_network
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      hadoop-namenode:
+        condition: service_healthy
+
+  # Vue 前端
+  vue:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.vue
+    container_name: movie_vue
+    ports:
+      - "8080:80"
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules
+    environment:
+      - VUE_APP_API_URL=http://localhost:8000
+    networks:
+      - movie_network
+    depends_on:
+      - django
+
+volumes:
+  mysql_data:
+  redis_data:
+  hadoop_namenode:
+  hadoop_datanode:
+  spark_data:
+
+networks:
+  movie_network:
+    driver: bridge
+
